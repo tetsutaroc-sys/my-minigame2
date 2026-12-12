@@ -43,11 +43,38 @@
   <script>
     const canvas = document.getElementById("gameCanvas");
     const ctx = canvas.getContext("2d");
-
     const width = canvas.width;   // 400
     const height = canvas.height; // 500
 
+    const STORAGE_KEY = "catch_the_falling_high_score_v1";
+    const MAX_LIVES = 3;
+
+    // ブラウザ保存からハイスコアを読み込み
+    function loadHighScore() {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        const parsed = Number(saved);
+        return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+      } catch (_) {
+        return 0;
+      }
+    }
+
+    // ハイスコアをブラウザに保存
+    function saveHighScore(value) {
+      try {
+        localStorage.setItem(STORAGE_KEY, String(value));
+      } catch (_) {
+        // ストレージ制限時は無視
+      }
+    }
+
+    // ゲーム状態変数
     let score = 0;
+    let highScore = loadHighScore();
+    let combo = 0;
+    let lives = MAX_LIVES;
+    let isGameOver = false;
 
     const player = {
       x: 175,
@@ -58,19 +85,58 @@
     };
 
     const itemSize = 15;
-    let itemSpeed = 4.0;
+    const baseItemSpeed = 4.0;
+    let itemSpeed = baseItemSpeed;
+
+    // type: "normal"（黄）, "rare"（緑）, "hazard"（赤）
     const item = {
-      x: Math.floor(Math.random() * (width - itemSize + 1)),
+      x: 0,
       y: 0,
       w: itemSize,
-      h: itemSize
+      h: itemSize,
+      type: "normal"
     };
+
+    function pickItemType() {
+      const r = Math.random();
+      if (r < 0.70) return "normal";  // 70%: 黄色（通常）
+      if (r < 0.85) return "rare";    // 15%: 緑色（レア：高得点＋回復）
+      return "hazard";                // 15%: 赤色（お邪魔：取るとダメージ）
+    }
+
+    function getItemColor(type) {
+      if (type === "rare") return "#4ade80";
+      if (type === "hazard") return "#ff4d6d";
+      return "#ffd23c";
+    }
 
     function resetItem(currentSpeed) {
       item.x = Math.floor(Math.random() * (width - itemSize + 1));
       item.y = 0;
+      item.type = pickItemType();
       return currentSpeed + 0.2;
     }
+
+    function updateScore(pointsToAdd) {
+      score += pointsToAdd;
+      if (score > highScore) {
+        highScore = score;
+        saveHighScore(highScore);
+      }
+    }
+
+    function restartGame() {
+      score = 0;
+      combo = 0;
+      lives = MAX_LIVES;
+      isGameOver = false;
+      itemSpeed = baseItemSpeed;
+      player.x = Math.floor((width - player.w) / 2);
+      resetItem(baseItemSpeed);
+    }
+
+    // 初期アイテム配置
+    resetItem(baseItemSpeed);
 
     function isColliding(a, b) {
       return (
@@ -81,16 +147,10 @@
       );
     }
 
-    // 入力状態管理
-    const keys = {
-      left: false,
-      right: false
-    };
-
+    // 入力状態
+    const keys = { left: false, right: false };
     let isMouseDown = false;
     let mouseX = width / 2;
-
-    // identifier -> 画面幅に対する割合 (0.0 ~ 1.0)
     const activeTouches = new Map();
 
     window.addEventListener("keydown", (e) => {
@@ -98,6 +158,9 @@
         keys.left = true;
       } else if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") {
         keys.right = true;
+      } else if (isGameOver && (e.key === "r" || e.key === "R" || e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        restartGame();
       }
     });
 
@@ -117,14 +180,16 @@
     }
 
     canvas.addEventListener("mousedown", (e) => {
+      if (isGameOver) {
+        restartGame();
+        return;
+      }
       isMouseDown = true;
       updateMousePos(e);
     });
 
     window.addEventListener("mousemove", (e) => {
-      if (isMouseDown) {
-        updateMousePos(e);
-      }
+      if (isMouseDown) updateMousePos(e);
     });
 
     window.addEventListener("mouseup", () => {
@@ -140,6 +205,10 @@
 
     canvas.addEventListener("touchstart", (e) => {
       e.preventDefault();
+      if (isGameOver) {
+        restartGame();
+        return;
+      }
       for (const touch of e.changedTouches) {
         activeTouches.set(touch.identifier, getNormalizedTouchX(touch));
       }
@@ -166,34 +235,30 @@
 
     function getMoveDirection() {
       let moveDir = 0;
-
       if (keys.left) moveDir -= 1;
       if (keys.right) moveDir += 1;
 
       if (activeTouches.size > 0) {
         const latestRatio = Array.from(activeTouches.values()).at(-1);
-        if (latestRatio < 0.5) {
-          moveDir -= 1;
-        } else {
-          moveDir += 1;
-        }
+        if (latestRatio < 0.5) moveDir -= 1;
+        else moveDir += 1;
       } else if (isMouseDown) {
-        if (mouseX < width / 2) {
-          moveDir -= 1;
-        } else {
-          moveDir += 1;
-        }
+        if (mouseX < width / 2) moveDir -= 1;
+        else moveDir += 1;
       }
 
       return moveDir;
     }
 
+    // 60FPS 固定ループ用タイマー
     let lastTime = performance.now();
     const targetFps = 60;
     const frameInterval = 1000 / targetFps;
     let accumulator = 0;
 
     function stepSimulation() {
+      if (isGameOver) return;
+
       const moveDir = getMoveDirection();
       player.x += moveDir * player.speed;
       player.x = Math.max(0, Math.min(width - player.w, player.x));
@@ -201,14 +266,47 @@
       item.y += Math.trunc(itemSpeed);
 
       if (isColliding(player, item)) {
-        score += 1;
-        itemSpeed = resetItem(itemSpeed);
+        if (item.type === "hazard") {
+          // お邪魔アイテム：ライフ減少＆コンボリセット
+          combo = 0;
+          lives -= 1;
+          itemSpeed = resetItem(itemSpeed);
+          if (lives <= 0) {
+            lives = 0;
+            isGameOver = true;
+          }
+        } else {
+          // 通常・レアアイテム：コンボ増加＆ボーナス加算
+          combo += 1;
+          const comboBonus = Math.floor((combo - 1) / 3); // 3連ごとに+1ボーナス
+          const basePoints = item.type === "rare" ? 3 : 1;
+          updateScore(basePoints + comboBonus);
+
+          if (item.type === "rare" && lives < MAX_LIVES) {
+            lives += 1;
+          }
+          itemSpeed = resetItem(itemSpeed);
+        }
       } else if (item.y > height) {
-        itemSpeed = resetItem(itemSpeed);
+        // 画面下まで落ちた場合
+        if (item.type !== "hazard") {
+          // 通常・レアを取り逃がしたらコンボリセット＆ライフ減少
+          combo = 0;
+          lives -= 1;
+          itemSpeed = resetItem(itemSpeed);
+          if (lives <= 0) {
+            lives = 0;
+            isGameOver = true;
+          }
+        } else {
+          // 赤いお邪魔アイテムは画面下に落ちてもセーフ
+          itemSpeed = resetItem(itemSpeed);
+        }
       }
     }
 
     function draw() {
+      // 背景クリア
       ctx.fillStyle = "#14141e";
       ctx.fillRect(0, 0, width, height);
 
@@ -216,15 +314,56 @@
       ctx.fillStyle = "#50c8ff";
       ctx.fillRect(player.x, player.y, player.w, player.h);
 
-      // 落下アイテム（黄色い四角）
-      ctx.fillStyle = "#ffd23c";
+      // 落下アイテム
+      ctx.fillStyle = getItemColor(item.type);
       ctx.fillRect(item.x, item.y, item.w, item.h);
 
-      // スコア表示
-      ctx.fillStyle = "#ffffff";
-      ctx.font = "32px sans-serif";
+      // HUD（スコア・ハイスコア・コンボ・ライフ）
       ctx.textBaseline = "top";
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 24px sans-serif";
       ctx.fillText(`Score: ${score}`, 10, 10);
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "bold 14px sans-serif";
+      ctx.fillText(`BEST: ${highScore}`, 10, 40);
+
+      if (combo >= 2) {
+        ctx.fillStyle = "#fbbf24";
+        ctx.font = "bold 16px sans-serif";
+        ctx.fillText(`${combo} COMBO!`, 10, 62);
+      }
+
+      // ライフ表示（右上）
+      ctx.fillStyle = "#ff4d6d";
+      ctx.font = "bold 16px sans-serif";
+      ctx.textAlign = "right";
+      ctx.fillText(`LIFE: ${"♥".repeat(lives)}${"♡".repeat(MAX_LIVES - lives)}`, width - 10, 12);
+      ctx.textAlign = "left";
+
+      // ゲームオーバー表示
+      if (isGameOver) {
+        ctx.fillStyle = "rgba(10, 10, 18, 0.78)";
+        ctx.fillRect(0, 0, width, height);
+
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 36px sans-serif";
+        ctx.fillText("GAME OVER", width / 2, 165);
+
+        ctx.fillStyle = "#ffd23c";
+        ctx.font = "bold 22px sans-serif";
+        ctx.fillText(`Score: ${score}`, width / 2, 220);
+
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "16px sans-serif";
+        ctx.fillText(`BEST: ${highScore}`, width / 2, 252);
+
+        ctx.fillStyle = "#50c8ff";
+        ctx.font = "bold 18px sans-serif";
+        ctx.fillText("Tap to Retry", width / 2, 315);
+        ctx.textAlign = "left";
+      }
     }
 
     function loop(now) {
